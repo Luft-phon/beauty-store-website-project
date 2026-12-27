@@ -23,20 +23,30 @@ import request from 'supertest';
 const {
     mockSessionsCreate,
     mockConstructEvent,
+    mockPaymentIntentsRetrieve,
+    mockPaymentIntentsUpdate,
     mockStripeInstance,
     mockCreateCalendarEvent,
     mockSendConfirmationEmail,
+    mockSendPaymentFailedEmail,
 } = vi.hoisted(() => {
-    const mockSessionsCreate        = vi.fn();
-    const mockConstructEvent        = vi.fn();
-    const mockCreateCalendarEvent   = vi.fn();
-    const mockSendConfirmationEmail = vi.fn();
+    const mockSessionsCreate         = vi.fn();
+    const mockConstructEvent         = vi.fn();
+    const mockPaymentIntentsRetrieve = vi.fn();
+    const mockPaymentIntentsUpdate   = vi.fn();
+    const mockCreateCalendarEvent    = vi.fn();
+    const mockSendConfirmationEmail  = vi.fn();
+    const mockSendPaymentFailedEmail = vi.fn();
 
     const mockStripeInstance = {
         checkout: {
             sessions: {
                 create: mockSessionsCreate,
             },
+        },
+        paymentIntents: {
+            retrieve: mockPaymentIntentsRetrieve,
+            update:   mockPaymentIntentsUpdate,
         },
         webhooks: {
             constructEvent: mockConstructEvent,
@@ -46,9 +56,12 @@ const {
     return {
         mockSessionsCreate,
         mockConstructEvent,
+        mockPaymentIntentsRetrieve,
+        mockPaymentIntentsUpdate,
         mockStripeInstance,
         mockCreateCalendarEvent,
         mockSendConfirmationEmail,
+        mockSendPaymentFailedEmail,
     };
 });
 
@@ -62,8 +75,9 @@ vi.mock('../services/calendar.service.js', () => ({
 }));
 
 vi.mock('../services/email.service.js', () => ({
-    sendConfirmationEmail: mockSendConfirmationEmail,
-    sendInquiryEmail:      vi.fn(),
+    sendConfirmationEmail:  mockSendConfirmationEmail,
+    sendPaymentFailedEmail: mockSendPaymentFailedEmail,
+    sendInquiryEmail:       vi.fn(),
 }));
 
 import app from '../app.js';
@@ -123,11 +137,16 @@ describe('Stripe Payment Workflow, Webhooks & Order State Machine', () => {
     beforeEach(() => {
         mockSessionsCreate.mockReset();
         mockConstructEvent.mockReset();
+        mockPaymentIntentsRetrieve.mockReset();
+        mockPaymentIntentsUpdate.mockReset();
         mockCreateCalendarEvent.mockReset();
         mockSendConfirmationEmail.mockReset();
+        mockSendPaymentFailedEmail.mockReset();
 
+        mockPaymentIntentsUpdate.mockResolvedValue({ id: 'pi_test_updated' });
         mockCreateCalendarEvent.mockResolvedValue(undefined);
         mockSendConfirmationEmail.mockResolvedValue({ id: 'email_test_123' });
+        mockSendPaymentFailedEmail.mockResolvedValue({ id: 'email_failed_123' });
 
         resetOrderStoreForTests();
         resetStripeIdempotencyForTests();
@@ -369,6 +388,7 @@ describe('Stripe Payment Workflow, Webhooks & Order State Machine', () => {
 
             expect(statusRes.status).toBe(200);
             expect(statusRes.body.status).toBe(OrderStatus.PENDING_PAYMENT);
+            expect(statusRes.body.paymentMethodType).toBe('card');
             expect(statusRes.body.emailStatus).toBe(EmailStatus.NONE);
             expect(mockSendConfirmationEmail).not.toHaveBeenCalled();
             expect(mockCreateCalendarEvent).not.toHaveBeenCalled();
@@ -454,49 +474,69 @@ describe('Stripe Payment Workflow, Webhooks & Order State Machine', () => {
             expect(mockCreateCalendarEvent).not.toHaveBeenCalled();
         });
 
-        // Scenario 6: Payment pending (ACH delayed notification)
-        it('Scenario 6: Checkout completed with payment_status="unpaid" (ACH pending) keeps order PENDING_PAYMENT and sends NO confirmation email until async_payment_succeeded', async () => {
+        // Scenario 6: Bank Account (ACH) processing sends NO email/Calendar; async_payment_succeeded triggers fulfillment once
+        it('Scenario 6: Valid Bank Checkout (processing) keeps order PENDING_PAYMENT with NO email and NO Calendar event, then async_payment_succeeded marks PAID and triggers email + Calendar exactly once', async () => {
+            const MOCK_PI_ID = 'pi_test_ach_scenario6';
             mockSessionsCreate.mockResolvedValueOnce({ id: MOCK_SESSION_ID, url: MOCK_CHECKOUT_URL });
             await request(app).post('/create-checkout-session').send({
                 ...VALID_REQUEST_BODY,
                 paymentMethodType: 'bank',
             });
             const createdOrder = getOrderBySessionId(MOCK_SESSION_ID);
+            const [createdSessionParams] = mockSessionsCreate.mock.calls[0];
 
-            // Step A: checkout.session.completed arrives with payment_status = 'unpaid'
-            const unpaidCompletedEvent = {
+            // Step A: checkout.session.completed arrives with status='complete', payment_status='unpaid', PI='processing'
+            const bankCompletedEvent = {
                 id: 'evt_ach_completed_unpaid',
                 type: 'checkout.session.completed',
                 livemode: false,
                 data: {
                     object: {
                         id: MOCK_SESSION_ID,
+                        status: 'complete',
                         payment_status: 'unpaid',
+                        payment_intent: MOCK_PI_ID,
+                        payment_method_types: ['us_bank_account'],
                         amount_total: 30000,
                         currency: 'usd',
-                        metadata: {
-                            orderId:     createdOrder.orderId,
-                            clientName:  VALID_REQUEST_BODY.clientName,
-                            clientEmail: VALID_REQUEST_BODY.clientEmail,
-                            clientPhone: VALID_REQUEST_BODY.clientPhone,
-                            serviceName: VALID_REQUEST_BODY.serviceName,
-                            date:        VALID_REQUEST_BODY.date,
-                            time:        VALID_REQUEST_BODY.time,
-                        },
+                        metadata: createdSessionParams.metadata,
                     },
                 },
             };
 
-            mockConstructEvent.mockReturnValueOnce(unpaidCompletedEvent);
-            const res1 = await sendWebhookRequest(unpaidCompletedEvent);
+            mockConstructEvent.mockReturnValueOnce(bankCompletedEvent);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce({
+                id: MOCK_PI_ID,
+                status: 'processing',
+                amount: 30000,
+                currency: 'usd',
+                payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                metadata: {},
+            });
+
+            const res1 = await sendWebhookRequest(bankCompletedEvent);
             expect(res1.status).toBe(200);
+            expect(res1.body.status).toBe(OrderStatus.PENDING_PAYMENT);
+            expect(res1.body.emailStatus).toBe(EmailStatus.QUEUED);
+            expect(res1.body.calendarStatus).toBe(CalendarStatus.NONE);
 
             const pendingOrder = getOrderById(createdOrder.orderId);
             expect(pendingOrder.status).toBe(OrderStatus.PENDING_PAYMENT);
+            expect(pendingOrder.calendarStatus).toBe(CalendarStatus.NONE);
+
+            // Critical rule: NO confirmation email and NO Calendar event while ACH is processing
             expect(mockSendConfirmationEmail).not.toHaveBeenCalled();
             expect(mockCreateCalendarEvent).not.toHaveBeenCalled();
 
-            // Step B: 4 business days later, checkout.session.async_payment_succeeded arrives with payment_status = 'paid'
+            // Verify read-only session-status reports PENDING_PAYMENT and paymentMethodType='bank'
+            const achStatusRes = await request(app)
+                .get(`/api/stripe/session-status?session_id=${MOCK_SESSION_ID}`);
+            expect(achStatusRes.status).toBe(200);
+            expect(achStatusRes.body.status).toBe(OrderStatus.PENDING_PAYMENT);
+            expect(achStatusRes.body.paymentMethodType).toBe('bank');
+            expect(achStatusRes.body.calendarStatus).toBe(CalendarStatus.NONE);
+
+            // Step B: 2–4 business days later, checkout.session.async_payment_succeeded arrives with payment_status='paid'
             const asyncSucceededEvent = {
                 id: 'evt_ach_async_succeeded',
                 type: 'checkout.session.async_payment_succeeded',
@@ -504,22 +544,44 @@ describe('Stripe Payment Workflow, Webhooks & Order State Machine', () => {
                 data: {
                     object: {
                         id: MOCK_SESSION_ID,
+                        status: 'complete',
                         payment_status: 'paid',
+                        payment_intent: MOCK_PI_ID,
                         amount_total: 30000,
                         currency: 'usd',
-                        metadata: unpaidCompletedEvent.data.object.metadata,
+                        metadata: createdSessionParams.metadata,
                     },
                 },
             };
 
             mockConstructEvent.mockReturnValueOnce(asyncSucceededEvent);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce({
+                id: MOCK_PI_ID,
+                status: 'succeeded',
+                amount: 30000,
+                currency: 'usd',
+                payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                metadata: {},
+            });
+
             const res2 = await sendWebhookRequest(asyncSucceededEvent);
             expect(res2.status).toBe(200);
+            expect(res2.body.status).toBe(OrderStatus.PAID);
 
             const paidOrder = getOrderById(createdOrder.orderId);
             expect(paidOrder.status).toBe(OrderStatus.PAID);
             expect(paidOrder.emailJob.status).toBe(EmailStatus.SENT);
+            expect(paidOrder.calendarStatus).toBe(CalendarStatus.CREATED);
+
+            // Fulfillment triggered exactly once on ACH settlement
             expect(mockSendConfirmationEmail).toHaveBeenCalledTimes(1);
+            expect(mockSendConfirmationEmail).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    clientName:    VALID_REQUEST_BODY.clientName,
+                    clientEmail:   VALID_REQUEST_BODY.clientEmail,
+                    paymentStatus: 'Paid',
+                })
+            );
             expect(mockCreateCalendarEvent).toHaveBeenCalledTimes(1);
         });
 
@@ -928,6 +990,852 @@ describe('Stripe Payment Workflow, Webhooks & Order State Machine', () => {
                 });
 
             expect(res.status).toBe(403);
+            expect(mockCreateCalendarEvent).not.toHaveBeenCalled();
+        });
+    });
+
+    // =========================================================================
+    // PART 3: Bank Account (ACH) Immediate Confirmation & Verification Workflow
+    // =========================================================================
+
+    describe('Bank Account (ACH) Immediate Confirmation & Verification Workflow', () => {
+        const MOCK_PI_ID = 'pi_test_bank_ach_001';
+
+        const createBankOrder = async (sessionId = MOCK_SESSION_ID) => {
+            mockSessionsCreate.mockResolvedValueOnce({ id: sessionId, url: MOCK_CHECKOUT_URL });
+            await request(app).post('/create-checkout-session').send({
+                ...VALID_REQUEST_BODY,
+                paymentMethodType: 'bank',
+            });
+            const order = getOrderBySessionId(sessionId);
+            const [sessionParams] = mockSessionsCreate.mock.calls[mockSessionsCreate.mock.calls.length - 1];
+            return { order, metadata: sessionParams.metadata };
+        };
+
+        const makeBankCompletedEvent = ({
+            eventId = 'evt_bank_completed_1',
+            sessionId = MOCK_SESSION_ID,
+            status = 'complete',
+            paymentStatus = 'unpaid',
+            paymentIntent = MOCK_PI_ID,
+            amountTotal = 30000,
+            currency = 'usd',
+            metadata = {},
+        }) => ({
+            id: eventId,
+            type: 'checkout.session.completed',
+            livemode: false,
+            data: {
+                object: {
+                    id: sessionId,
+                    status,
+                    payment_status: paymentStatus,
+                    payment_intent: paymentIntent,
+                    payment_method_types: ['us_bank_account'],
+                    amount_total: amountTotal,
+                    currency,
+                    metadata,
+                },
+            },
+        });
+
+        it('Card and Apple Pay payments retain existing behavior (no paymentStatus label passed to email)', async () => {
+            mockSessionsCreate.mockResolvedValueOnce({ id: MOCK_SESSION_ID, url: MOCK_CHECKOUT_URL });
+            await request(app).post('/create-checkout-session').send({
+                ...VALID_REQUEST_BODY,
+                paymentMethodType: 'card',
+            });
+            const createdOrder = getOrderBySessionId(MOCK_SESSION_ID);
+
+            const applePayEvent = {
+                id: 'evt_apple_pay_1',
+                type: 'checkout.session.completed',
+                livemode: false,
+                data: {
+                    object: {
+                        id: MOCK_SESSION_ID,
+                        status: 'complete',
+                        payment_status: 'paid',
+                        payment_method_types: ['card'],
+                        amount_total: 30000,
+                        currency: 'usd',
+                        metadata: {
+                            orderId:       createdOrder.orderId,
+                            clientName:    VALID_REQUEST_BODY.clientName,
+                            clientEmail:   VALID_REQUEST_BODY.clientEmail,
+                            clientPhone:   VALID_REQUEST_BODY.clientPhone,
+                            clientAddress: VALID_REQUEST_BODY.clientAddress,
+                            serviceName:   VALID_REQUEST_BODY.serviceName,
+                            date:          VALID_REQUEST_BODY.date,
+                            time:          VALID_REQUEST_BODY.time,
+                        },
+                    },
+                },
+            };
+
+            mockConstructEvent.mockReturnValueOnce(applePayEvent);
+            const res = await sendWebhookRequest(applePayEvent);
+
+            expect(res.status).toBe(200);
+            expect(getOrderById(createdOrder.orderId).status).toBe(OrderStatus.PAID);
+            expect(mockCreateCalendarEvent).toHaveBeenCalledTimes(1);
+            expect(mockSendConfirmationEmail).toHaveBeenCalledTimes(1);
+            // Card / Apple Pay must NOT pass paymentStatus so email remains untouched
+            expect(mockSendConfirmationEmail.mock.calls[0][0].paymentStatus).toBeUndefined();
+            // Card flow does not call paymentIntents.retrieve
+            expect(mockPaymentIntentsRetrieve).not.toHaveBeenCalled();
+        });
+
+        it('Unpaid Bank Checkout does NOT trigger email or Calendar even when PaymentIntent is already succeeded (waits for async_payment_succeeded)', async () => {
+            const { order, metadata } = await createBankOrder();
+
+            const event = makeBankCompletedEvent({ metadata });
+            mockConstructEvent.mockReturnValueOnce(event);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce({
+                id: MOCK_PI_ID,
+                status: 'succeeded',
+                amount: 30000,
+                currency: 'usd',
+                payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                metadata: {},
+            });
+
+            const res = await sendWebhookRequest(event);
+            expect(res.status).toBe(200);
+            expect(res.body.status).toBe(OrderStatus.PENDING_PAYMENT);
+            expect(getOrderById(order.orderId).status).toBe(OrderStatus.PENDING_PAYMENT);
+            expect(mockSendConfirmationEmail).not.toHaveBeenCalled();
+            expect(mockCreateCalendarEvent).not.toHaveBeenCalled();
+        });
+
+        it('Rejects invalid Bank Checkouts (non-complete status, missing PI, non-processing PI, wrong payment method, untrusted session) with zero emails and zero Calendar events', async () => {
+            const { order, metadata } = await createBankOrder();
+
+            // 1. Checkout status !== 'complete'
+            const openEvent = makeBankCompletedEvent({ eventId: 'evt_inv_1', status: 'open', metadata });
+            mockConstructEvent.mockReturnValueOnce(openEvent);
+            const res1 = await sendWebhookRequest(openEvent);
+            expect(res1.status).toBe(400);
+
+            // 2. Missing payment_intent
+            const noPiEvent = makeBankCompletedEvent({ eventId: 'evt_inv_2', paymentIntent: null, metadata });
+            mockConstructEvent.mockReturnValueOnce(noPiEvent);
+            const res2 = await sendWebhookRequest(noPiEvent);
+            expect(res2.status).toBe(400);
+
+            // 3. PaymentIntent status is 'requires_payment_method' (not processing/succeeded)
+            const badPiStatusEvent = makeBankCompletedEvent({ eventId: 'evt_inv_3', metadata });
+            mockConstructEvent.mockReturnValueOnce(badPiStatusEvent);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce({
+                id: MOCK_PI_ID,
+                status: 'requires_payment_method',
+                amount: 30000,
+                currency: 'usd',
+                payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                metadata: {},
+            });
+            const res3 = await sendWebhookRequest(badPiStatusEvent);
+            expect(res3.status).toBe(400);
+
+            // 4. Actual payment method is 'card' instead of 'us_bank_account'
+            const wrongMethodEvent = makeBankCompletedEvent({ eventId: 'evt_inv_4', metadata });
+            mockConstructEvent.mockReturnValueOnce(wrongMethodEvent);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce({
+                id: MOCK_PI_ID,
+                status: 'processing',
+                amount: 30000,
+                currency: 'usd',
+                payment_method: { id: 'pm_card_1', type: 'card' },
+                metadata: {},
+            });
+            const res4 = await sendWebhookRequest(wrongMethodEvent);
+            expect(res4.status).toBe(400);
+
+            // 5. Arbitrary unpaid Checkout Session NOT created by our backend
+            const forgedEvent = makeBankCompletedEvent({
+                eventId: 'evt_inv_5',
+                sessionId: 'cs_test_untrusted_forged',
+                metadata: {
+                    orderId: 'ord_forged_999',
+                    clientName: 'Attacker',
+                    clientEmail: 'attacker@example.com',
+                },
+            });
+            mockConstructEvent.mockReturnValueOnce(forgedEvent);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce({
+                id: MOCK_PI_ID,
+                status: 'processing',
+                amount: 30000,
+                currency: 'usd',
+                payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                metadata: {},
+            });
+            const res5 = await sendWebhookRequest(forgedEvent);
+            expect(res5.status).toBe(400);
+
+            expect(getOrderById(order.orderId).status).toBe(OrderStatus.PENDING_PAYMENT);
+            expect(mockSendConfirmationEmail).not.toHaveBeenCalled();
+            expect(mockCreateCalendarEvent).not.toHaveBeenCalled();
+        });
+
+        it('Rejects Bank Checkout on amount or currency mismatch (session or PaymentIntent) with zero fulfillment', async () => {
+            const { order, metadata } = await createBankOrder();
+
+            // 1. Session amount mismatch
+            const badSessionAmt = makeBankCompletedEvent({ eventId: 'evt_amt_1', amountTotal: 100, metadata });
+            mockConstructEvent.mockReturnValueOnce(badSessionAmt);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce({
+                id: MOCK_PI_ID,
+                status: 'processing',
+                amount: 30000,
+                currency: 'usd',
+                payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                metadata: {},
+            });
+            expect((await sendWebhookRequest(badSessionAmt)).status).toBe(400);
+
+            // 2. PaymentIntent amount mismatch
+            const badPiAmt = makeBankCompletedEvent({ eventId: 'evt_amt_2', amountTotal: 30000, metadata });
+            mockConstructEvent.mockReturnValueOnce(badPiAmt);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce({
+                id: MOCK_PI_ID,
+                status: 'processing',
+                amount: 500,
+                currency: 'usd',
+                payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                metadata: {},
+            });
+            expect((await sendWebhookRequest(badPiAmt)).status).toBe(400);
+
+            // 3. Currency mismatch
+            const badCurr = makeBankCompletedEvent({ eventId: 'evt_curr_1', currency: 'eur', metadata });
+            mockConstructEvent.mockReturnValueOnce(badCurr);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce({
+                id: MOCK_PI_ID,
+                status: 'processing',
+                amount: 30000,
+                currency: 'eur',
+                payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                metadata: {},
+            });
+            expect((await sendWebhookRequest(badCurr)).status).toBe(400);
+
+            expect(getOrderById(order.orderId).status).toBe(OrderStatus.PENDING_PAYMENT);
+            expect(mockSendConfirmationEmail).not.toHaveBeenCalled();
+            expect(mockCreateCalendarEvent).not.toHaveBeenCalled();
+        });
+
+        it('Duplicate ACH async_payment_succeeded webhooks (same event ID and new event ID) do not duplicate email or Calendar event', async () => {
+            const { order, metadata } = await createBankOrder();
+
+            const pi = {
+                id: MOCK_PI_ID,
+                status: 'succeeded',
+                amount: 30000,
+                currency: 'usd',
+                payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                metadata: {},
+            };
+
+            const makeAsyncSucceeded = (eventId) => ({
+                id: eventId,
+                type: 'checkout.session.async_payment_succeeded',
+                livemode: false,
+                data: {
+                    object: {
+                        id: MOCK_SESSION_ID,
+                        status: 'complete',
+                        payment_status: 'paid',
+                        payment_intent: MOCK_PI_ID,
+                        amount_total: 30000,
+                        currency: 'usd',
+                        metadata,
+                    },
+                },
+            });
+
+            const event1 = makeAsyncSucceeded('evt_ach_dup_1');
+            mockConstructEvent.mockReturnValueOnce(event1);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce(pi);
+            expect((await sendWebhookRequest(event1)).status).toBe(200);
+            expect(getOrderById(order.orderId).status).toBe(OrderStatus.PAID);
+
+            // Same event ID redelivered
+            mockConstructEvent.mockReturnValueOnce(event1);
+            const dup1 = await sendWebhookRequest(event1);
+            expect(dup1.status).toBe(200);
+            expect(dup1.body.duplicate).toBe(true);
+
+            // Manual replay with different event ID
+            const event2 = makeAsyncSucceeded('evt_ach_dup_2');
+            mockConstructEvent.mockReturnValueOnce(event2);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce({
+                ...pi,
+                metadata: { lecharme_email_status: 'SENT', lecharme_calendar_status: 'CREATED' },
+            });
+            const dup2 = await sendWebhookRequest(event2);
+            expect(dup2.status).toBe(200);
+            expect(dup2.body.duplicate).toBe(true);
+
+            expect(mockSendConfirmationEmail).toHaveBeenCalledTimes(1);
+            expect(mockCreateCalendarEvent).toHaveBeenCalledTimes(1);
+        });
+
+        it('ACH async_payment_failed after processing transitions order to PAYMENT_FAILED with NO email and NO Calendar event', async () => {
+            const { order, metadata } = await createBankOrder();
+
+            // Step 1: checkout.session.completed (processing) -> PENDING_PAYMENT, no email, no Calendar
+            const completedEvent = makeBankCompletedEvent({ eventId: 'evt_failflow_1', metadata });
+            mockConstructEvent.mockReturnValueOnce(completedEvent);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce({
+                id: MOCK_PI_ID,
+                status: 'processing',
+                amount: 30000,
+                currency: 'usd',
+                payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                metadata: {},
+            });
+            expect((await sendWebhookRequest(completedEvent)).status).toBe(200);
+            expect(mockSendConfirmationEmail).not.toHaveBeenCalled();
+            expect(mockCreateCalendarEvent).not.toHaveBeenCalled();
+
+            // Step 2: ACH later fails -> PAYMENT_FAILED, no email, no Calendar
+            const failedEvent = {
+                id: 'evt_failflow_2',
+                type: 'checkout.session.async_payment_failed',
+                livemode: false,
+                data: {
+                    object: {
+                        id: MOCK_SESSION_ID,
+                        status: 'complete',
+                        payment_status: 'unpaid',
+                        payment_intent: MOCK_PI_ID,
+                        amount_total: 30000,
+                        currency: 'usd',
+                        metadata,
+                    },
+                },
+            };
+            mockConstructEvent.mockReturnValueOnce(failedEvent);
+            const failRes = await sendWebhookRequest(failedEvent);
+            expect(failRes.status).toBe(200);
+
+            const failedOrder = getOrderById(order.orderId);
+            expect(failedOrder.status).toBe(OrderStatus.PAYMENT_FAILED);
+            expect(failedOrder.calendarStatus).toBe(CalendarStatus.NONE);
+            expect(mockSendConfirmationEmail).not.toHaveBeenCalled();
+            expect(mockCreateCalendarEvent).not.toHaveBeenCalled();
+            expect(mockSendPaymentFailedEmail).toHaveBeenCalledTimes(1);
+            expect(mockSendPaymentFailedEmail).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    orderId:     order.orderId,
+                    sessionId:   MOCK_SESSION_ID,
+                    clientEmail: VALID_REQUEST_BODY.clientEmail,
+                })
+            );
+
+            // Replayed failure event does NOT send duplicate failure notification email
+            mockConstructEvent.mockReturnValueOnce(failedEvent);
+            expect((await sendWebhookRequest(failedEvent)).status).toBe(200);
+            expect(mockSendPaymentFailedEmail).toHaveBeenCalledTimes(1);
+        });
+
+        it('payment_intent.payment_failed logs only and does NOT create orphan orders or modify Checkout order state', async () => {
+            const { order } = await createBankOrder();
+
+            const piFailedEvent = {
+                id: 'evt_pi_failed_only',
+                type: 'payment_intent.payment_failed',
+                livemode: false,
+                data: {
+                    object: {
+                        id: 'pi_unrelated_123',
+                        status: 'requires_payment_method',
+                        amount: 30000,
+                        currency: 'usd',
+                        metadata: {},
+                    },
+                },
+            };
+            mockConstructEvent.mockReturnValueOnce(piFailedEvent);
+            const res = await sendWebhookRequest(piFailedEvent);
+            expect(res.status).toBe(200);
+
+            // Original order remains untouched; no orphan order created for pi_unrelated_123
+            expect(getOrderById(order.orderId).status).toBe(OrderStatus.PENDING_PAYMENT);
+            expect(getOrderBySessionId('pi_unrelated_123')).toBeNull();
+            expect(mockSendConfirmationEmail).not.toHaveBeenCalled();
+            expect(mockCreateCalendarEvent).not.toHaveBeenCalled();
+        });
+
+        it('Email failure after ACH PAID keeps order PAID, creates Calendar event, and allows safe retry of ONLY email', async () => {
+            const { order, metadata } = await createBankOrder();
+
+            mockSendConfirmationEmail.mockRejectedValueOnce(new Error('Resend 503 outage'));
+
+            const asyncSucceeded = {
+                id: 'evt_email_err_after_paid',
+                type: 'checkout.session.async_payment_succeeded',
+                livemode: false,
+                data: {
+                    object: {
+                        id: MOCK_SESSION_ID,
+                        status: 'complete',
+                        payment_status: 'paid',
+                        payment_intent: MOCK_PI_ID,
+                        amount_total: 30000,
+                        currency: 'usd',
+                        metadata,
+                    },
+                },
+            };
+            mockConstructEvent.mockReturnValueOnce(asyncSucceeded);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce({
+                id: MOCK_PI_ID,
+                status: 'succeeded',
+                amount: 30000,
+                currency: 'usd',
+                payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                metadata: {},
+            });
+
+            const res1 = await sendWebhookRequest(asyncSucceeded);
+            expect(res1.status).toBe(200);
+            expect(res1.body.status).toBe(OrderStatus.PAID);
+            expect(res1.body.emailStatus).toBe(EmailStatus.FAILED);
+            expect(res1.body.calendarStatus).toBe(CalendarStatus.CREATED);
+
+            expect(getOrderById(order.orderId).status).toBe(OrderStatus.PAID);
+            expect(mockCreateCalendarEvent).toHaveBeenCalledTimes(1);
+            expect(mockSendConfirmationEmail).toHaveBeenCalledTimes(1);
+
+            // Retry via POST /api/stripe/retry-email: only email runs, Calendar NOT duplicated
+            mockSendConfirmationEmail.mockResolvedValueOnce({ id: 'email_recovered' });
+            const retryRes = await request(app)
+                .post('/api/stripe/retry-email')
+                .send({ orderId: order.orderId });
+
+            expect(retryRes.status).toBe(200);
+            expect(retryRes.body.status).toBe(OrderStatus.PAID);
+            expect(retryRes.body.emailStatus).toBe(EmailStatus.SENT);
+            expect(retryRes.body.calendarStatus).toBe(CalendarStatus.CREATED);
+            expect(mockCreateCalendarEvent).toHaveBeenCalledTimes(1);
+            expect(mockSendConfirmationEmail).toHaveBeenCalledTimes(2);
+        });
+
+        it('Calendar failure after ACH PAID keeps order PAID, sends email, and allows safe retry of ONLY Calendar without duplicating email', async () => {
+            const { order, metadata } = await createBankOrder();
+
+            mockCreateCalendarEvent.mockRejectedValueOnce(new Error('Google Calendar 503 outage'));
+
+            const asyncSucceeded = {
+                id: 'evt_cal_err_after_paid',
+                type: 'checkout.session.async_payment_succeeded',
+                livemode: false,
+                data: {
+                    object: {
+                        id: MOCK_SESSION_ID,
+                        status: 'complete',
+                        payment_status: 'paid',
+                        payment_intent: MOCK_PI_ID,
+                        amount_total: 30000,
+                        currency: 'usd',
+                        metadata,
+                    },
+                },
+            };
+            mockConstructEvent.mockReturnValueOnce(asyncSucceeded);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce({
+                id: MOCK_PI_ID,
+                status: 'succeeded',
+                amount: 30000,
+                currency: 'usd',
+                payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                metadata: {},
+            });
+
+            const res1 = await sendWebhookRequest(asyncSucceeded);
+            expect(res1.status).toBe(200);
+            expect(res1.body.status).toBe(OrderStatus.PAID);
+            expect(res1.body.emailStatus).toBe(EmailStatus.SENT);
+            expect(res1.body.calendarStatus).toBe(CalendarStatus.FAILED);
+            expect(mockSendConfirmationEmail).toHaveBeenCalledTimes(1);
+            expect(mockCreateCalendarEvent).toHaveBeenCalledTimes(1);
+
+            // Retry via webhook replay: ONLY Calendar runs, email is NOT duplicated
+            mockCreateCalendarEvent.mockResolvedValueOnce(undefined);
+            mockConstructEvent.mockReturnValueOnce(asyncSucceeded);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce({
+                id: MOCK_PI_ID,
+                status: 'succeeded',
+                amount: 30000,
+                currency: 'usd',
+                payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                metadata: { lecharme_email_status: 'SENT' },
+            });
+
+            const res2 = await sendWebhookRequest(asyncSucceeded);
+            expect(res2.status).toBe(200);
+
+            const finalOrder = getOrderById(order.orderId);
+            expect(finalOrder.status).toBe(OrderStatus.PAID);
+            expect(finalOrder.emailJob.status).toBe(EmailStatus.SENT);
+            expect(finalOrder.calendarStatus).toBe(CalendarStatus.CREATED);
+            expect(mockSendConfirmationEmail).toHaveBeenCalledTimes(1);
+            expect(mockCreateCalendarEvent).toHaveBeenCalledTimes(2);
+        });
+
+        it('Concurrent checkout.session.completed and checkout.session.async_payment_succeeded serialize cleanly with PAID status and zero duplicates', async () => {
+            const { order, metadata } = await createBankOrder();
+
+            mockSendConfirmationEmail.mockImplementationOnce(
+                () => new Promise(resolve => setTimeout(() => resolve({ id: 'e1' }), 35))
+            );
+
+            const completedEvent = makeBankCompletedEvent({ eventId: 'evt_conc_bank_1', metadata });
+            const asyncSucceededEvent = {
+                id: 'evt_conc_bank_2',
+                type: 'checkout.session.async_payment_succeeded',
+                livemode: false,
+                data: {
+                    object: {
+                        id: MOCK_SESSION_ID,
+                        status: 'complete',
+                        payment_status: 'paid',
+                        payment_intent: MOCK_PI_ID,
+                        amount_total: 30000,
+                        currency: 'usd',
+                        metadata,
+                    },
+                },
+            };
+
+            mockConstructEvent
+                .mockReturnValueOnce(completedEvent)
+                .mockReturnValueOnce(asyncSucceededEvent);
+
+            mockPaymentIntentsRetrieve
+                .mockResolvedValueOnce({
+                    id: MOCK_PI_ID,
+                    status: 'processing',
+                    amount: 30000,
+                    currency: 'usd',
+                    payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                    metadata: {},
+                })
+                .mockResolvedValueOnce({
+                    id: MOCK_PI_ID,
+                    status: 'succeeded',
+                    amount: 30000,
+                    currency: 'usd',
+                    payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                    metadata: {},
+                });
+
+            const [resA, resB] = await Promise.all([
+                sendWebhookRequest(completedEvent),
+                sendWebhookRequest(asyncSucceededEvent),
+            ]);
+
+            expect(resA.status).toBe(200);
+            expect(resB.status).toBe(200);
+
+            const finalOrder = getOrderById(order.orderId);
+            expect(finalOrder.status).toBe(OrderStatus.PAID);
+            expect(mockSendConfirmationEmail).toHaveBeenCalledTimes(1);
+            expect(mockCreateCalendarEvent).toHaveBeenCalledTimes(1);
+        });
+
+        it('Out-of-order async_payment_succeeded before completed sends Payment Status: Paid and late completed does NOT downgrade PAID or duplicate', async () => {
+            const { order, metadata } = await createBankOrder();
+
+            const asyncSucceededEvent = {
+                id: 'evt_ooo_1',
+                type: 'checkout.session.async_payment_succeeded',
+                livemode: false,
+                data: {
+                    object: {
+                        id: MOCK_SESSION_ID,
+                        status: 'complete',
+                        payment_status: 'paid',
+                        payment_intent: MOCK_PI_ID,
+                        amount_total: 30000,
+                        currency: 'usd',
+                        metadata,
+                    },
+                },
+            };
+            mockConstructEvent.mockReturnValueOnce(asyncSucceededEvent);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce({
+                id: MOCK_PI_ID,
+                status: 'succeeded',
+                amount: 30000,
+                currency: 'usd',
+                payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                metadata: {},
+            });
+
+            const res1 = await sendWebhookRequest(asyncSucceededEvent);
+            expect(res1.status).toBe(200);
+            expect(getOrderById(order.orderId).status).toBe(OrderStatus.PAID);
+            expect(mockSendConfirmationEmail).toHaveBeenCalledWith(
+                expect.objectContaining({ paymentStatus: 'Paid' })
+            );
+
+            // Late checkout.session.completed (unpaid) arrives after PAID
+            const lateCompleted = makeBankCompletedEvent({ eventId: 'evt_ooo_2', metadata });
+            mockConstructEvent.mockReturnValueOnce(lateCompleted);
+            const res2 = await sendWebhookRequest(lateCompleted);
+            expect(res2.status).toBe(200);
+            expect(res2.body.duplicate).toBe(true);
+            expect(getOrderById(order.orderId).status).toBe(OrderStatus.PAID);
+            expect(mockSendConfirmationEmail).toHaveBeenCalledTimes(1);
+            expect(mockCreateCalendarEvent).toHaveBeenCalledTimes(1);
+        });
+
+        it('Out-of-order async_payment_failed before completed blocks late completed from sending email or creating Calendar event', async () => {
+            const { order, metadata } = await createBankOrder();
+
+            const failedEvent = {
+                id: 'evt_ooo_fail_1',
+                type: 'checkout.session.async_payment_failed',
+                livemode: false,
+                data: {
+                    object: {
+                        id: MOCK_SESSION_ID,
+                        status: 'complete',
+                        payment_status: 'unpaid',
+                        payment_intent: MOCK_PI_ID,
+                        amount_total: 30000,
+                        currency: 'usd',
+                        metadata,
+                    },
+                },
+            };
+            mockConstructEvent.mockReturnValueOnce(failedEvent);
+            expect((await sendWebhookRequest(failedEvent)).status).toBe(200);
+            expect(getOrderById(order.orderId).status).toBe(OrderStatus.PAYMENT_FAILED);
+
+            const lateCompleted = makeBankCompletedEvent({ eventId: 'evt_ooo_fail_2', metadata });
+            mockConstructEvent.mockReturnValueOnce(lateCompleted);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce({
+                id: MOCK_PI_ID,
+                status: 'processing',
+                amount: 30000,
+                currency: 'usd',
+                payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                metadata: {},
+            });
+            const res2 = await sendWebhookRequest(lateCompleted);
+            expect(res2.status).toBe(200);
+            expect(getOrderById(order.orderId).status).toBe(OrderStatus.PAYMENT_FAILED);
+            expect(mockSendConfirmationEmail).not.toHaveBeenCalled();
+            expect(mockCreateCalendarEvent).not.toHaveBeenCalled();
+        });
+
+        it('Render server restart between ACH Processing and async_payment_succeeded verifies signed expected amount and fulfills exactly once', async () => {
+            const { order, metadata } = await createBankOrder();
+
+            const persistedPiMetadata = {};
+            mockPaymentIntentsUpdate.mockImplementation(async (_piId, { metadata: updates }) => {
+                Object.assign(persistedPiMetadata, updates);
+                return { id: MOCK_PI_ID, metadata: persistedPiMetadata };
+            });
+
+            // Day 0: Bank Checkout completed (processing) -> NO email, NO calendar
+            const completedEvent = makeBankCompletedEvent({ eventId: 'evt_restart_1', metadata });
+            mockConstructEvent.mockReturnValueOnce(completedEvent);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce({
+                id: MOCK_PI_ID,
+                status: 'processing',
+                amount: 30000,
+                currency: 'usd',
+                payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                metadata: {},
+            });
+            expect((await sendWebhookRequest(completedEvent)).status).toBe(200);
+            expect(mockSendConfirmationEmail).not.toHaveBeenCalled();
+            expect(mockCreateCalendarEvent).not.toHaveBeenCalled();
+
+            // Simulate Render server restart (all in-memory Maps & Sets wiped!)
+            resetOrderStoreForTests();
+            resetStripeIdempotencyForTests();
+            expect(getOrderById(order.orderId)).toBeNull();
+
+            // Day 3 (after restart): tampered amount_total MUST be rejected against HMAC-signed metadata
+            const tamperedAsync = {
+                id: 'evt_restart_tampered',
+                type: 'checkout.session.async_payment_succeeded',
+                livemode: false,
+                data: {
+                    object: {
+                        id: MOCK_SESSION_ID,
+                        status: 'complete',
+                        payment_status: 'paid',
+                        payment_intent: MOCK_PI_ID,
+                        amount_total: 100, // tampered!
+                        currency: 'usd',
+                        metadata,
+                    },
+                },
+            };
+            mockConstructEvent.mockReturnValueOnce(tamperedAsync);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce({
+                id: MOCK_PI_ID,
+                status: 'succeeded',
+                amount: 100,
+                currency: 'usd',
+                payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                metadata: persistedPiMetadata,
+            });
+            expect((await sendWebhookRequest(tamperedAsync)).status).toBe(400);
+
+            // Day 3 (after restart): legitimate async_payment_succeeded fulfills once & persists markers
+            const asyncSucceededEvent = {
+                id: 'evt_restart_2',
+                type: 'checkout.session.async_payment_succeeded',
+                livemode: false,
+                data: {
+                    object: {
+                        id: MOCK_SESSION_ID,
+                        status: 'complete',
+                        payment_status: 'paid',
+                        payment_intent: MOCK_PI_ID,
+                        amount_total: 30000,
+                        currency: 'usd',
+                        metadata,
+                    },
+                },
+            };
+            mockConstructEvent.mockReturnValueOnce(asyncSucceededEvent);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce({
+                id: MOCK_PI_ID,
+                status: 'succeeded',
+                amount: 30000,
+                currency: 'usd',
+                payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                metadata: persistedPiMetadata,
+            });
+
+            const res2 = await sendWebhookRequest(asyncSucceededEvent);
+            expect(res2.status).toBe(200);
+            expect(res2.body.status).toBe(OrderStatus.PAID);
+
+            const hydratedPaidOrder = getOrderById(order.orderId);
+            expect(hydratedPaidOrder.status).toBe(OrderStatus.PAID);
+            expect(hydratedPaidOrder.emailJob.status).toBe(EmailStatus.SENT);
+            expect(hydratedPaidOrder.calendarStatus).toBe(CalendarStatus.CREATED);
+            expect(persistedPiMetadata.lecharme_email_status).toBe('SENT');
+            expect(persistedPiMetadata.lecharme_calendar_status).toBe('CREATED');
+
+            expect(mockSendConfirmationEmail).toHaveBeenCalledTimes(1);
+            expect(mockCreateCalendarEvent).toHaveBeenCalledTimes(1);
+        });
+
+        it('Render restart after partial failure on ACH settlement (Email sent, Calendar failed) retries ONLY Calendar without duplicating Email', async () => {
+            const { order, metadata } = await createBankOrder();
+
+            const persistedPiMetadata = {};
+            mockPaymentIntentsUpdate.mockImplementation(async (_piId, { metadata: updates }) => {
+                Object.assign(persistedPiMetadata, updates);
+                return { id: MOCK_PI_ID, metadata: persistedPiMetadata };
+            });
+
+            const asyncSucceededEvent = {
+                id: 'evt_restart_partial_1',
+                type: 'checkout.session.async_payment_succeeded',
+                livemode: false,
+                data: {
+                    object: {
+                        id: MOCK_SESSION_ID,
+                        status: 'complete',
+                        payment_status: 'paid',
+                        payment_intent: MOCK_PI_ID,
+                        amount_total: 30000,
+                        currency: 'usd',
+                        metadata,
+                    },
+                },
+            };
+
+            // Attempt 1: Email succeeds (persisted to PI metadata), Calendar fails
+            mockCreateCalendarEvent.mockRejectedValueOnce(new Error('Google Calendar timeout'));
+            mockConstructEvent.mockReturnValueOnce(asyncSucceededEvent);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce({
+                id: MOCK_PI_ID,
+                status: 'succeeded',
+                amount: 30000,
+                currency: 'usd',
+                payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                metadata: {},
+            });
+            expect((await sendWebhookRequest(asyncSucceededEvent)).status).toBe(200);
+            expect(persistedPiMetadata.lecharme_email_status).toBe('SENT');
+            expect(persistedPiMetadata.lecharme_calendar_status).toBeUndefined();
+            expect(mockSendConfirmationEmail).toHaveBeenCalledTimes(1);
+            expect(mockCreateCalendarEvent).toHaveBeenCalledTimes(1);
+
+            // Simulate Render restart
+            resetOrderStoreForTests();
+            resetStripeIdempotencyForTests();
+
+            // Attempt 2 (after restart): Calendar recovers; Email NOT duplicated
+            mockCreateCalendarEvent.mockResolvedValueOnce(undefined);
+            mockConstructEvent.mockReturnValueOnce(asyncSucceededEvent);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce({
+                id: MOCK_PI_ID,
+                status: 'succeeded',
+                amount: 30000,
+                currency: 'usd',
+                payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                metadata: persistedPiMetadata,
+            });
+
+            const res2 = await sendWebhookRequest(asyncSucceededEvent);
+            expect(res2.status).toBe(200);
+            expect(getOrderById(order.orderId).status).toBe(OrderStatus.PAID);
+            expect(getOrderById(order.orderId).calendarStatus).toBe(CalendarStatus.CREATED);
+            expect(getOrderById(order.orderId).emailJob.status).toBe(EmailStatus.SENT);
+            expect(mockSendConfirmationEmail).toHaveBeenCalledTimes(1);
+            expect(mockCreateCalendarEvent).toHaveBeenCalledTimes(2);
+        });
+
+        it('Rejects untrusted checkout.session.async_payment_succeeded without original order data or valid HMAC integrity signature', async () => {
+            const untrustedAsyncEvent = {
+                id: 'evt_untrusted_async_1',
+                type: 'checkout.session.async_payment_succeeded',
+                livemode: false,
+                data: {
+                    object: {
+                        id: 'cs_test_unknown_session_999',
+                        status: 'complete',
+                        payment_status: 'paid',
+                        payment_intent: MOCK_PI_ID,
+                        amount_total: 30000,
+                        currency: 'usd',
+                        metadata: {
+                            orderId: 'ord_unknown_999',
+                            clientName: 'Unknown',
+                            clientEmail: 'unknown@example.com',
+                        },
+                    },
+                },
+            };
+
+            mockConstructEvent.mockReturnValueOnce(untrustedAsyncEvent);
+            mockPaymentIntentsRetrieve.mockResolvedValueOnce({
+                id: MOCK_PI_ID,
+                status: 'succeeded',
+                amount: 30000,
+                currency: 'usd',
+                payment_method: { id: 'pm_bank_1', type: 'us_bank_account' },
+                metadata: {},
+            });
+
+            const res = await sendWebhookRequest(untrustedAsyncEvent);
+            expect(res.status).toBe(400);
+            expect(res.body.error).toMatch(/trusted original order data unavailable/i);
+            expect(mockSendConfirmationEmail).not.toHaveBeenCalled();
             expect(mockCreateCalendarEvent).not.toHaveBeenCalled();
         });
     });
